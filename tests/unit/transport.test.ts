@@ -86,7 +86,7 @@ describe("transport", () => {
         const reported: ReconnectContext[] = [];
         const pool = new CallPool({
             baseUrl: "https://example.com",
-            retry: { delay: 0, reconnect: { codes: [403], onReconnect: context => reported.push(context) } },
+            retry: { delay: 0, reconnect: { enabled: true, codes: [403], onReconnect: context => reported.push(context) } },
             transport: factory,
         });
         try {
@@ -102,14 +102,14 @@ describe("transport", () => {
         const failure = new Error("socket hang up");
         const resolveStatus = () => (requests.length === 1 ? "blocked" : undefined);
         const { factory, requests, reconnections } = fakeTransport([200, failure, failure]);
-        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, maxAttempts: 4, codes: ["blocked"], reconnect: { codes: ["blocked"] } }, resolveStatus, transport: factory });
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, maxAttempts: 4, codes: ["blocked"], reconnect: { enabled: true, codes: ["blocked"] } }, resolveStatus, transport: factory });
         try {
             await pool.request("/");
             expect(reconnections.count).toBe(1);
         } finally { await pool.close(); }
 
         const other = fakeTransport([failure, failure]);
-        const reconnecting = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { networkErrors: true } }, transport: other.factory });
+        const reconnecting = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { enabled: true, networkErrors: true } }, transport: other.factory });
         try {
             await reconnecting.request("/");
             expect(other.reconnections.count).toBe(2);
@@ -136,7 +136,7 @@ describe("transport", () => {
                 reconnections.count += 1;
             },
         });
-        const pool = new CallPool({ baseUrl: "https://example.com", concurrency: { limit: 10 }, retry: { delay: 0, reconnect: { codes: [403] } }, transport: factory });
+        const pool = new CallPool({ baseUrl: "https://example.com", concurrency: { limit: 10 }, retry: { delay: 0, reconnect: { enabled: true, codes: [403] } }, transport: factory });
         try {
             const results = await Promise.all(Array.from({ length: 10 }, () => pool.request("/")));
             expect(results).toHaveLength(10);
@@ -148,7 +148,7 @@ describe("transport", () => {
 
     it("reconnects again when the new connection fails too", async () => {
         const { factory, reconnections } = fakeTransport([403, 403]);
-        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { codes: [403] } }, transport: factory });
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { enabled: true, codes: [403] } }, transport: factory });
         try {
             await expect(pool.request("/")).resolves.toEqual({ ok: true });
             expect(reconnections.count).toBe(2);
@@ -157,7 +157,7 @@ describe("transport", () => {
 
     it("keeps the retry when onReconnect throws", async () => {
         const { factory } = fakeTransport([403]);
-        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { codes: [403], onReconnect: () => { throw new Error("log down"); } } }, transport: factory });
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { enabled: true, codes: [403], onReconnect: () => { throw new Error("log down"); } } }, transport: factory });
         try {
             await expect(pool.request("/")).resolves.toEqual({ ok: true });
         } finally { await pool.close(); }
@@ -165,7 +165,7 @@ describe("transport", () => {
 
     it("does not wait for a stalled reconnection past the deadline or the caller's abort", async () => {
         const { factory } = fakeTransport([503, 503], { reconnect: () => new Promise<void>(() => {}) });
-        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { codes: [503] } }, transport: factory });
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { enabled: true, codes: [503] } }, transport: factory });
         const controller = new AbortController();
         const reason = new Error("stop");
         try {
@@ -179,17 +179,45 @@ describe("transport", () => {
 
     it("refuses retry.reconnect with a transport that cannot reconnect, and a transport still exposing rotate", () => {
         const { factory } = fakeTransport([], { reconnect: undefined });
-        expect(() => new CallPool({ baseUrl: "https://example.com", retry: { reconnect: { codes: [403] } }, transport: factory })).toThrow(/needs a transport that can reconnect/);
+        expect(() => new CallPool({ baseUrl: "https://example.com", retry: { reconnect: { enabled: true, codes: [403] } }, transport: factory })).toThrow(/needs a transport that can reconnect/);
         const legacy = fakeTransport([], { reconnect: undefined, rotate: () => {} } as Partial<Transport>);
         expect(() => new CallPool({ baseUrl: "https://example.com", transport: legacy.factory })).toThrow(/'Transport.rotate' was replaced/);
     });
 
+    it("stays on the connection while retry.reconnect is not enabled, even with codes", async () => {
+        const { factory, reconnections } = fakeTransport([403, 403]);
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { codes: [403], networkErrors: true } }, transport: factory });
+        try {
+            await expect(pool.request("/")).resolves.toEqual({ ok: true });
+            expect(reconnections.count).toBe(0);
+        } finally { await pool.close(); }
+    });
+
+    it("reconnects on 403 and 429 by default once enabled, and not on a 5xx", async () => {
+        const { factory, reconnections } = fakeTransport([403, 429, 503]);
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, maxAttempts: 4, reconnect: { enabled: true } }, transport: factory });
+        try {
+            await expect(pool.request("/")).resolves.toEqual({ ok: true });
+            expect(reconnections.count).toBe(2);
+        } finally { await pool.close(); }
+    });
+
+    it("limits the default reconnect codes to those retry.codes retries", async () => {
+        const { factory, reconnections } = fakeTransport([403]);
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, codes: [403, "5xx"], reconnect: { enabled: true } }, transport: factory });
+        try {
+            await expect(pool.request("/")).resolves.toEqual({ ok: true });
+            expect(reconnections.count).toBe(1);
+        } finally { await pool.close(); }
+    });
+
     it("refuses reconnect selectors the retry policy never repeats", () => {
         const base = { baseUrl: "https://example.com", transport: fakeTransport().factory };
-        expect(() => new CallPool({ ...base, retry: { codes: ["5xx"], reconnect: { codes: [403] } } })).toThrow(/has 403, which 'retry.codes' does not retry/);
-        expect(() => new CallPool({ ...base, retry: { codes: [403], reconnect: { codes: ["4xx"] } } })).toThrow(/has "4xx"/);
-        expect(() => new CallPool({ ...base, retry: { networkErrors: false, reconnect: { networkErrors: true } } })).toThrow(/requires 'retry.networkErrors'/);
-        expect(() => new CallPool({ ...base, retry: { codes: ["4xx"], reconnect: { codes: [403] } } })).not.toThrow();
+        expect(() => new CallPool({ ...base, retry: { codes: ["5xx"], reconnect: { enabled: true, codes: [403] } } })).toThrow(/has 403, which 'retry.codes' does not retry/);
+        expect(() => new CallPool({ ...base, retry: { codes: [403], reconnect: { enabled: true, codes: ["4xx"] } } })).toThrow(/has "4xx"/);
+        expect(() => new CallPool({ ...base, retry: { networkErrors: false, reconnect: { enabled: true, networkErrors: true } } })).toThrow(/requires 'retry.networkErrors'/);
+        expect(() => new CallPool({ ...base, retry: { reconnect: { enabled: "yes" as unknown as boolean } } })).toThrow(/'retry.reconnect.enabled' must be a boolean/);
+        expect(() => new CallPool({ ...base, retry: { codes: ["4xx"], reconnect: { enabled: true, codes: [403] } } })).not.toThrow();
     });
 
     it("settles the caller at its abort, and keeps the slot and close() until the transport's request settles", async () => {
@@ -211,7 +239,7 @@ describe("transport", () => {
 
     it("does not reconnect when the failure is not retried", async () => {
         const { factory, reconnections } = fakeTransport([404]);
-        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { codes: [403] } }, transport: factory });
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { enabled: true, codes: [403] } }, transport: factory });
         try {
             await expect(pool.request("/")).rejects.toMatchObject({ statusCode: 404 });
             expect(reconnections.count).toBe(0);

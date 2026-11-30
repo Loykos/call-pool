@@ -147,11 +147,12 @@ export interface CallPoolOptions {
         /** Maximum wait in ms honored from a valid Retry-After. Default: 60000 */
         maxRetryAfter?: number;
         /**
-         * Which retries run on a new connection, opened by the transport's
-         * `reconnect()`: a new client, so a new TLS session and, behind a proxy
-         * that assigns an IP per connection or with a `proxyUrl` function, a new
-         * IP. Without it every retry reuses the current connection (a slow
-         * server). A failure episode reconnects once: attempts sent on a
+         * Which retries recreate the transport's connection first (a new
+         * client, socket and TLS session), through its `reconnect()`. With a
+         * proxy that gives a new IP to a new connection or session, this rotates
+         * the IP; with a fixed proxy or none, only the connection changes.
+         * Disabled by default: every retry reuses the current connection (a
+         * slow server). A failure episode reconnects once: attempts sent on a
          * connection already replaced retry on the current one.
          */
         reconnect?: ReconnectOptions;
@@ -181,7 +182,12 @@ export interface CallPoolOptions {
 
 /** `retry.reconnect`: the failures that move the retry to a new connection. */
 export interface ReconnectOptions {
-    /** Statuses that reconnect; `retry.codes` must retry each of them. Default: [] */
+    /** Default: false */
+    enabled?: boolean;
+    /**
+     * Statuses that reconnect; `retry.codes` must retry each of them.
+     * Default: [403, 429], limited to those `retry.codes` retries.
+     */
     codes?: readonly StatusCodeSelector[];
     /** Transport errors (timeouts, resets, refused tunnels) reconnect too; requires `retry.networkErrors`. Default: false */
     networkErrors?: boolean;

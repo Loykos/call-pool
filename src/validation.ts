@@ -129,6 +129,9 @@ function validateReconnect(retry: CallPoolOptions["retry"]): void {
     if (typeof reconnect !== "object" || reconnect === null || Array.isArray(reconnect)) {
         throw new Error("[CallPool] 'retry.reconnect' must be an object");
     }
+    if (reconnect.enabled !== undefined && typeof reconnect.enabled !== "boolean") {
+        throw new Error("[CallPool] 'retry.reconnect.enabled' must be a boolean");
+    }
     validateCodes(reconnect.codes, "retry.reconnect.codes");
     if (reconnect.networkErrors !== undefined && typeof reconnect.networkErrors !== "boolean") {
         throw new Error("[CallPool] 'retry.reconnect.networkErrors' must be a boolean");

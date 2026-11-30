@@ -112,7 +112,7 @@ describe("fetchTransport", () => {
         });
         const pool = new CallPool({
             baseUrl: "https://api.example.com",
-            retry: { delay: 0, reconnect: { codes: [403] } },
+            retry: { delay: 0, reconnect: { enabled: true, codes: [403] } },
             transport: fetchTransport({ create }),
         });
         try {
@@ -126,7 +126,7 @@ describe("fetchTransport", () => {
     });
 
     it("cannot reconnect a plain fetch function", () => {
-        expect(() => new CallPool({ baseUrl: "https://api.example.com", retry: { reconnect: { codes: [403] } }, transport: fetchTransport(fakeFetch().fetch) })).toThrow(/needs a transport that can reconnect/);
+        expect(() => new CallPool({ baseUrl: "https://api.example.com", retry: { reconnect: { enabled: true, codes: [403] } }, transport: fetchTransport(fakeFetch().fetch) })).toThrow(/needs a transport that can reconnect/);
     });
 
     it("retries when building a client fails, on the next client", async () => {

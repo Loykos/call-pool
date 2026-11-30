@@ -46,7 +46,7 @@ describe.each(TRANSPORTS)("retry.reconnect over real connections: %s", (_name, t
     it("retries on a new connection when the status is in reconnect.codes", async () => {
         const started = await startServer();
         server = started.server;
-        pool = new CallPool({ baseUrl: started.baseUrl, retry: { delay: 0, maxAttempts: 3, reconnect: { codes: [403] } }, transport: transport() });
+        pool = new CallPool({ baseUrl: started.baseUrl, retry: { delay: 0, maxAttempts: 3, reconnect: { enabled: true, codes: [403] } }, transport: transport() });
         await expect(pool.request("/")).resolves.toBe("200");
         expect(started.sockets()).toBe(2);
         expect(pool.getStats().reconnects).toBe(1);
