@@ -211,8 +211,11 @@ const pool = new CallPool({
     concurrency: { limit: 10 },
     retry: {
         codes: [403, 408, 429, "5xx"],
-        // Reconnects on the default [403, 429]: reconnect codes must be a subset of retry.codes
-        reconnect: { enabled: true, onReconnect: ({ status, reconnects }) => console.log(`new IP after ${status}`, reconnects) },
+        reconnect: {
+            enabled: true,
+            codes: [403, 429], // the default; a subset of retry.codes
+            onReconnect: ({ status, reconnects }) => console.log(`new IP after ${status}`, reconnects),
+        },
     },
     transport: impitTransport({ browser: "chrome", proxyUrl: () => proxies.next() }),
 });
