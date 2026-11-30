@@ -4,7 +4,7 @@ import { CallPoolError, PoolClosedError } from "./errors.js";
 import { RateGate } from "./rate-gate.js";
 import { RequestScheduler } from "./scheduler.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
-import { DEFAULT_RETRY_CODES, isNamedStatus, matchesCode, parseRetryAfter } from "./http-policy.js";
+import { DEFAULT_RECONNECT_CODES, DEFAULT_RETRY_CODES, isNamedStatus, matchesCode, parseRetryAfter } from "./http-policy.js";
 import { RequestDeadline } from "./request-deadline.js";
 import { validateOptions, validateMaxElapsedTime, validateResolveStatus, validateTimeout } from "./validation.js";
 import type { Transport } from "./transports/transport.js";
@@ -35,6 +35,7 @@ export class CallPool {
     private retryCodes: readonly StatusCodeSelector[];
     private breaker: CircuitBreaker | undefined;
     private retryNetworkErrors: boolean;
+    private reconnectEnabled: boolean;
     private reconnectCodes: readonly StatusCodeSelector[];
     private reconnectNetworkErrors: boolean;
     private onReconnect: ReconnectOptions["onReconnect"];
@@ -123,9 +124,13 @@ export class CallPool {
         this.retryCodes = [...(options.retry?.codes ?? DEFAULT_RETRY_CODES)];
         this.breaker = options.circuitBreaker?.enabled ? new CircuitBreaker(options.circuitBreaker) : undefined;
         this.retryNetworkErrors = options.retry?.networkErrors ?? true;
-        this.reconnectCodes = [...(options.retry?.reconnect?.codes ?? [])];
-        this.reconnectNetworkErrors = options.retry?.reconnect?.networkErrors ?? false;
-        this.onReconnect = options.retry?.reconnect?.onReconnect;
+        const reconnect = options.retry?.reconnect;
+        this.reconnectEnabled = reconnect?.enabled ?? false;
+        // The default codes follow the retry policy; explicit ones were validated against it
+        const reconnectCodes = reconnect?.codes ?? DEFAULT_RECONNECT_CODES.filter(code => matchesCode(code, this.retryCodes));
+        this.reconnectCodes = this.reconnectEnabled ? [...reconnectCodes] : [];
+        this.reconnectNetworkErrors = this.reconnectEnabled && (reconnect?.networkErrors ?? false);
+        this.onReconnect = reconnect?.onReconnect;
 
         // --- 3. CONCURRENCY SETUP ---
         // Adaptive pools may slow-start from initialConcurrency; otherwise
@@ -150,7 +155,7 @@ export class CallPool {
         if (this.client.reconnect) return;
         const message = "rotate" in this.client
             ? "[CallPool] 'Transport.rotate' was replaced by 'Transport.reconnect' in 0.11 (see migration notes)"
-            : this.reconnectCodes.length > 0 || this.reconnectNetworkErrors
+            : this.reconnectEnabled
                 ? "[CallPool] 'retry.reconnect' needs a transport that can reconnect: undiciTransport, impitTransport or fetchTransport with a factory"
                 : undefined;
         if (!message) return;

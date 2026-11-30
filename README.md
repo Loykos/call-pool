@@ -91,6 +91,12 @@ const pool = new CallPool({
         factor: 2,
         maxDelay: 60_000,
         maxRetryAfter: 60_000,
+        reconnect: {
+            enabled: false,        // every retry reuses the current connection
+            codes: [403, 429],     // once enabled; limited to those retry.codes retries
+            networkErrors: false,
+            onReconnect: undefined,
+        },
     },
     circuitBreaker: {
         enabled: false,
@@ -181,15 +187,20 @@ The rate-limit signal requires `adaptive.enabled`. To pause the whole pool, enab
 | `retry.factor` | `number` | `2` | Backoff multiplier per retry |
 | `retry.maxDelay` | `number` | `60000` | Maximum backoff wait |
 | `retry.maxRetryAfter` | `number` | `60000` | Maximum wait from a valid `Retry-After` |
-| `retry.reconnect.codes` | `readonly StatusCodeSelector[]` | `[]` | Failures retried on a new connection; each must be in `retry.codes` |
-| `retry.reconnect.networkErrors` | `boolean` | `false` | Transport failures retried on a new connection; requires `retry.networkErrors` |
+| `retry.reconnect.enabled` | `boolean` | `false` | Recreate the transport's connection before the retries selected below |
+| `retry.reconnect.codes` | `readonly StatusCodeSelector[]` | `[403, 429]`, limited to those in `retry.codes` | Failures that recreate the connection (new client, socket and TLS session) before the retry; each code set explicitly must be in `retry.codes` |
+| `retry.reconnect.networkErrors` | `boolean` | `false` | Transport failures that recreate the connection too; requires `retry.networkErrors` |
 | `retry.reconnect.onReconnect` | `(context) => void` | — | Called once per new connection with `{ attempt, status, error, reconnects }` |
 
 Codes accept HTTP errors from 400 to 599, `"4xx"`, `"5xx"`, or a named status from [status resolution](#status-resolution). A valid `Retry-After` (seconds or HTTP date) replaces exponential backoff for that response. Cancellation and invalid local arguments are never retried.
 
 #### Reconnecting
 
-`retry.codes` decides **whether** a failure is retried, `retry.reconnect` decides **from where**. Without `reconnect`, every retry reuses the current connection: right for a slow or overloaded server. With it, the selected failures make the transport open a new client before the retry: a new TLS session and, behind a proxy that assigns an IP per connection or with an impit `proxyUrl` function, a new IP.
+`retry.codes` decides **whether** a failure is retried, `retry.reconnect` decides **on which connection**. While `reconnect` is not enabled, every retry reuses the current connection: right for a slow or overloaded server. Enabled, the selected failures make the transport recreate its connection before the retry: a new client, a new socket and a new TLS session.
+
+> **Note: IP rotation.** A reconnection changes the exit IP only when the proxy gives a new one to a new connection:
+> - with a `proxyUrl` function (impit) that returns a new proxy or session, or a rotating gateway that assigns an IP per connection, a reconnection **rotates the IP**;
+> - with a fixed proxy (a gateway whose exit IP does not change) or no proxy, it **only recreates the connection**, on the same IP.
 
 ```ts
 import { CallPool } from "call-pool";
@@ -200,7 +211,7 @@ const pool = new CallPool({
     concurrency: { limit: 10 },
     retry: {
         codes: [403, 408, "5xx"],
-        reconnect: { codes: [403], onReconnect: ({ status, reconnects }) => console.log(`new IP after ${status}`, reconnects) },
+        reconnect: { enabled: true, onReconnect: ({ status, reconnects }) => console.log(`new IP after ${status}`, reconnects) },
     },
     transport: impitTransport({ browser: "chrome", proxyUrl: () => proxies.next() }),
 });
@@ -208,15 +219,15 @@ const pool = new CallPool({
 
 One failure episode reconnects once. When a blocked connection fails ten requests in flight, the first failure opens a new connection and the other nine, sent on the replaced one, retry on the new connection without opening another. A failure of an attempt sent on the new connection reconnects again. `getStats().reconnects` counts the connections opened.
 
-| Transport | A reconnection |
-| --- | --- |
-| `undiciTransport()` | Opens a new `Pool` or `ProxyAgent`; the old one closes once its requests are done |
-| `impitTransport({ proxyUrl: () => … })` | Builds a new client and asks the function for a proxy again |
-| `impitTransport({ proxyUrl: "…" })` or no proxy | Builds a new client: new connection, same IP |
-| `fetchTransport({ create })` | Calls `create()` again |
-| `fetchTransport(fetch)` | Not supported: `retry.reconnect` throws at construction |
+| Transport | Connection | IP |
+| --- | --- | --- |
+| `undiciTransport()` | New `Pool` or `ProxyAgent`; the old one closes once its requests are done | New only behind a rotating proxy (`network.uri`) |
+| `impitTransport({ proxyUrl: () => … })` | New client; the function is called again | New when the function returns a new proxy or session |
+| `impitTransport({ proxyUrl: "…" })` or no proxy | New client | Same |
+| `fetchTransport({ create })` | `create()` again | Depends on the client `create()` builds |
+| `fetchTransport(fetch)` | Not supported: enabling `retry.reconnect` throws at construction | — |
 
-A selector `retry.codes` does not retry, or `networkErrors` without `retry.networkErrors`, is a configuration error raised by the constructor.
+The default codes follow `retry.codes`: with `retry.codes: [403]`, `{ enabled: true }` reconnects on 403 only. A code set explicitly that `retry.codes` does not retry (`retry.codes: [403]` with `reconnect.codes: [403, 429]`) could never fire: the constructor throws, as it does for `networkErrors` without `retry.networkErrors`.
 
 ### Circuit breaker
 
@@ -392,14 +403,18 @@ Circuit state is `"disabled"`, `"closed"`, `"open"` or `"half-open"`. `pausedFor
 
 ## Migration notes
 
+### 0.11.x to 0.12.0
+
+`retry.reconnect` is enabled only with `enabled: true`, like `circuitBreaker`; its codes default to `[403, 429]` (those `retry.codes` retries). A 0.11 configuration `reconnect: { codes: [403] }` is disabled in 0.12: add `enabled: true`.
+
 ### 0.10.x to 0.11.0
 
 Retries no longer change client by default. In 0.10 a transport with a client factory (impit, `fetchTransport({ create })`) built a new client before every retry; now a retry reuses the connection unless `retry.reconnect` selects the failure.
 
 | 0.10 | 0.11 |
 | --- | --- |
-| `impitTransport({ proxyUrl, rotateOn: ctx => ctx.status === 403 })` | `impitTransport({ proxyUrl })` and `retry: { reconnect: { codes: [403] } }` |
-| `rotateOn` omitted (every retry) | `retry.reconnect` with the same codes as `retry.codes` and `networkErrors: true` |
+| `impitTransport({ proxyUrl, rotateOn: ctx => ctx.status === 403 })` | `impitTransport({ proxyUrl })` and `retry: { reconnect: { enabled: true, codes: [403] } }` (0.12) |
+| `rotateOn` omitted (every retry) | `retry.reconnect` enabled, with the same codes as `retry.codes` and `networkErrors: true` |
 | `Transport.rotate(context)` | `Transport.reconnect()`; the pool decides when |
 | `RetryContext` | `ReconnectContext` in `retry.reconnect.onReconnect` |
 
