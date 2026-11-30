@@ -210,8 +210,8 @@ const pool = new CallPool({
     baseUrl: "https://www.example.com",
     concurrency: { limit: 10 },
     retry: {
-        codes: [403, 408, "5xx"],
-        // Reconnects on 403 only: of the default [403, 429], 429 is not retried here
+        codes: [403, 408, 429, "5xx"],
+        // Reconnects on the default [403, 429]: reconnect codes must be a subset of retry.codes
         reconnect: { enabled: true, onReconnect: ({ status, reconnects }) => console.log(`new IP after ${status}`, reconnects) },
     },
     transport: impitTransport({ browser: "chrome", proxyUrl: () => proxies.next() }),
