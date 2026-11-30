@@ -102,7 +102,7 @@ describe("fetchTransport", () => {
         }
     });
 
-    it("builds a new client from the factory before every retry rotateOn selects", async () => {
+    it("builds a new client from the factory at every reconnection retry.reconnect selects", async () => {
         let built = 0;
         const statuses = [403, 503, 200];
         const create = vi.fn(() => {
@@ -112,13 +112,21 @@ describe("fetchTransport", () => {
         });
         const pool = new CallPool({
             baseUrl: "https://api.example.com",
-            retry: { delay: 0 },
-            transport: fetchTransport({ create }, { rotateOn: ({ status }) => status === 403 }),
+            retry: { delay: 0, reconnect: { codes: [403] } },
+            transport: fetchTransport({ create }),
         });
         try {
             await expect(pool.request("/")).resolves.toEqual({ client: 2 });
             expect(create).toHaveBeenCalledTimes(2);
         } finally { await pool.close(); }
+    });
+
+    it("points a JavaScript caller still passing rotateOn to retry.reconnect", () => {
+        expect(() => fetchTransport({ create: () => fakeFetch().fetch }, { rotateOn: () => true } as never)).toThrow(/'rotateOn' was replaced by 'retry.reconnect'/);
+    });
+
+    it("cannot reconnect a plain fetch function", () => {
+        expect(() => new CallPool({ baseUrl: "https://api.example.com", retry: { reconnect: { codes: [403] } }, transport: fetchTransport(fakeFetch().fetch) })).toThrow(/needs a transport that can reconnect/);
     });
 
     it("retries when building a client fails, on the next client", async () => {

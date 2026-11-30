@@ -49,7 +49,9 @@ const oldPauseCodes: CallPoolOptions = { baseUrl: "http://example.com", retry: {
 const unsupportedOnOpen: CallPoolOptions = { baseUrl: "http://example.com", circuitBreaker: { onOpen: "reject" } };
 new CallPool({ baseUrl: "https://example.com", transport: undiciTransport({ network: proxyOptions }) });
 new CallPool({ baseUrl: "https://example.com", transport: fetchTransport(fetch) });
-new CallPool({ baseUrl: "https://example.com", transport: fetchTransport({ create: async () => fetch }, { rotateOn: ({ status }) => status === 403 }) });
+new CallPool({ baseUrl: "https://example.com", retry: { reconnect: { codes: [403, "blocked"], networkErrors: true, onReconnect: ({ attempt, status, reconnects }) => void [attempt, status, reconnects] } }, transport: fetchTransport({ create: async () => fetch }) });
+// @ts-expect-error rotateOn was replaced by retry.reconnect
+fetchTransport({ create: async () => fetch }, { rotateOn: () => true });
 new CallPool({ baseUrl: "https://example.com", transport: impitTransport({ browser: "chrome", proxyUrl: async () => "http://proxy.example.com:3128" }) });
 const ownTransport: TransportFactory = () => ({
     request: async () => ({ statusCode: 200, headers: {}, body: { text: async () => "", arrayBuffer: async () => new ArrayBuffer(0) } }),

@@ -146,6 +146,15 @@ export interface CallPoolOptions {
         maxDelay?: number;
         /** Maximum wait in ms honored from a valid Retry-After. Default: 60000 */
         maxRetryAfter?: number;
+        /**
+         * Which retries run on a new connection, opened by the transport's
+         * `reconnect()`: a new client, so a new TLS session and, behind a proxy
+         * that assigns an IP per connection or with a `proxyUrl` function, a new
+         * IP. Without it every retry reuses the current connection (a slow
+         * server). A failure episode reconnects once: attempts sent on a
+         * connection already replaced retry on the current one.
+         */
+        reconnect?: ReconnectOptions;
     };
 
     /** Pool-wide HTTP failure protection; open circuits retain waiting work. */
@@ -168,6 +177,27 @@ export interface CallPoolOptions {
      * @deprecated Since 0.10: use `transport: undiciTransport({ network })`. Removed in 1.0.
      */
     network?: NetworkOptions;
+}
+
+/** `retry.reconnect`: the failures that move the retry to a new connection. */
+export interface ReconnectOptions {
+    /** Statuses that reconnect; `retry.codes` must retry each of them. Default: [] */
+    codes?: readonly StatusCodeSelector[];
+    /** Transport errors (timeouts, resets, refused tunnels) reconnect too; requires `retry.networkErrors`. Default: false */
+    networkErrors?: boolean;
+    /** Called once per new connection, before the retry; an error it throws is ignored. */
+    onReconnect?(context: ReconnectContext): void;
+}
+
+/** The failure that opened a new connection. */
+export interface ReconnectContext {
+    /** 1-based number of the failed attempt. */
+    attempt: number;
+    /** HTTP or resolved status (403, "blocked"); undefined for a transport error. */
+    status?: number | string;
+    error: unknown;
+    /** Connections opened so far by the pool, this one included. */
+    reconnects: number;
 }
 
 export type CircuitBreakerState = "disabled" | "closed" | "open" | "half-open";
@@ -305,4 +335,6 @@ export interface CallPoolStats {
     circuitBreaker: CircuitBreakerState;
     /** Milliseconds before an open circuit admits probes; 0 in other states. */
     pausedFor: number;
+    /** New connections opened by `retry.reconnect` since the pool started. */
+    reconnects: number;
 }

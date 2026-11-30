@@ -1,4 +1,4 @@
-import { isNamedStatus } from "./http-policy.js";
+import { DEFAULT_RETRY_CODES, isNamedStatus, matchesCode } from "./http-policy.js";
 import { CallPoolOptions, NetworkOptions, StatusCodeSelector } from "./types.js";
 
 export function validateOptions(options: CallPoolOptions): void {
@@ -118,6 +118,32 @@ function validateRetryOptions(retry: CallPoolOptions["retry"]): void {
     validateCodes(retry?.codes, "retry.codes");
     if (retry && "pauseCodes" in retry) {
         throw new Error("[CallPool] 'retry.pauseCodes' was replaced by 'circuitBreaker'");
+    }
+    validateReconnect(retry);
+}
+
+/** A reconnection happens only before a retry: a selector the retry policy never repeats could never fire. */
+function validateReconnect(retry: CallPoolOptions["retry"]): void {
+    const reconnect = retry?.reconnect;
+    if (reconnect === undefined) return;
+    if (typeof reconnect !== "object" || reconnect === null || Array.isArray(reconnect)) {
+        throw new Error("[CallPool] 'retry.reconnect' must be an object");
+    }
+    validateCodes(reconnect.codes, "retry.reconnect.codes");
+    if (reconnect.networkErrors !== undefined && typeof reconnect.networkErrors !== "boolean") {
+        throw new Error("[CallPool] 'retry.reconnect.networkErrors' must be a boolean");
+    }
+    if (reconnect.onReconnect !== undefined && typeof reconnect.onReconnect !== "function") {
+        throw new Error("[CallPool] 'retry.reconnect.onReconnect' must be a function");
+    }
+    const retried = retry?.codes ?? DEFAULT_RETRY_CODES;
+    // "4xx", "5xx" and names must appear as such; a code may also be covered by a range
+    const missing = reconnect.codes?.find(code => (typeof code === "number" ? !matchesCode(code, retried) : !retried.includes(code)));
+    if (missing !== undefined) {
+        throw new Error(`[CallPool] 'retry.reconnect.codes' has ${JSON.stringify(missing)}, which 'retry.codes' does not retry`);
+    }
+    if (reconnect.networkErrors && retry?.networkErrors === false) {
+        throw new Error("[CallPool] 'retry.reconnect.networkErrors' requires 'retry.networkErrors'");
     }
 }
 

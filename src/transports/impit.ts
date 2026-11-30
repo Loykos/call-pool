@@ -5,7 +5,7 @@ import type { TransportFactory } from "./transport.js";
 /**
  * impit errors a retry cannot fix: a malformed request, a refused proxy login,
  * misuse of a body. Timeouts, network, remote protocol and proxy tunnel errors
- * are retried, on a new client when the transport rotates.
+ * are retried, on a new client when `retry.reconnect` selects them.
  */
 const FATAL_ERRORS = new Set([
     "InvalidURL",
@@ -27,10 +27,12 @@ const FATAL_ERRORS = new Set([
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 export interface ImpitTransportOptions extends Omit<ImpitOptions, "proxyUrl"> {
-    /** Fixed proxy, or a factory called for the first client and again at every rotation. Undefined: direct. */
+    /**
+     * Fixed proxy, or a function called for the first client and again at every
+     * reconnection (a new proxy session, so a new IP). Undefined: direct. With a
+     * fixed proxy or none, a reconnection opens a new connection on the same IP.
+     */
     proxyUrl?: string | (() => string | undefined | Promise<string | undefined>);
-    /** Which retries build a new client (new TLS session and, with a proxy factory, a new proxy). Default: every retry. */
-    rotateOn?: FetchTransportOptions["rotateOn"];
     /** Extra init fields for every request (e.g. `forceHttp3`). */
     init?: FetchTransportOptions["init"];
 }
@@ -45,7 +47,9 @@ export function isImpitFatal(error: unknown): boolean {
  * fingerprint (`browser: "chrome"`, `"firefox"`, …). Redirects reach
  * the pool as responses, like with the Undici transport.
  */
-export function impitTransport({ proxyUrl, rotateOn, init, timeout = DEFAULT_TIMEOUT_MS, ...impit }: ImpitTransportOptions = {}): TransportFactory {
+export function impitTransport(options: ImpitTransportOptions = {}): TransportFactory {
+    if ("rotateOn" in options) throw new Error("[CallPool] 'rotateOn' was replaced by 'retry.reconnect' in 0.11 (see migration notes)");
+    const { proxyUrl, init, timeout = DEFAULT_TIMEOUT_MS, ...impit } = options;
     return fetchTransport(
         {
             async create(): Promise<FetchLike> {
@@ -54,7 +58,7 @@ export function impitTransport({ proxyUrl, rotateOn, init, timeout = DEFAULT_TIM
                 return (url, { method, body, signal, ...rest }) => exchange(client, url, { ...(rest as RequestInit), method: method as HttpMethod, body: (body ?? undefined) as RequestInit["body"] }, signal);
             },
         },
-        { init, rotateOn, isFatal: isImpitFatal },
+        { init, isFatal: isImpitFatal },
     );
 }
 
