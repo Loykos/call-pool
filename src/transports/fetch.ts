@@ -1,5 +1,5 @@
 import { untilAborted } from "../abort.js";
-import type { RetryContext, Transport, TransportFactory } from "./transport.js";
+import type { Transport, TransportFactory } from "./transport.js";
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
@@ -41,8 +41,9 @@ export interface FetchResponseLike {
 export type FetchLike = (url: string, init: FetchInit) => Promise<FetchResponseLike>;
 
 /**
- * Builds the client, at start and again at every rotation: for clients bound to
- * a proxy or a TLS session when they are created (impit with `proxyUrl`).
+ * Builds the client, at start, at every `reconnect()` and after a failed build:
+ * for clients bound to a proxy or a TLS session when they are created (impit
+ * with `proxyUrl`).
  */
 export interface FetchFactory {
     create(): FetchLike | Promise<FetchLike>;
@@ -53,8 +54,6 @@ export interface FetchTransportOptions {
     init?: Record<string, unknown>;
     /** Default "manual": redirects reach the pool as responses, like with the Undici transport. */
     redirect?: FetchInit["redirect"];
-    /** With a FetchFactory, which retries build a new client. Default: every retry. */
-    rotateOn?(context: RetryContext): boolean;
     /** Client errors a retry cannot fix. Default: none, transport errors are retried. */
     isFatal?(error: unknown): boolean;
     /** Releases the client's resources when the pool closes. */
@@ -70,21 +69,33 @@ export class TransportTimeoutError extends Error {
 }
 
 /**
- * Adapts a Fetch API client to the pool. A plain function is used as is; a
- * {@link FetchFactory} is called at start and again before the retries
- * `rotateOn` selects. Redirects are not followed unless `redirect` says so.
+ * Adapts a Fetch API client to the pool. A plain function is used as is and
+ * cannot reconnect; a {@link FetchFactory} is called at start, at every
+ * `reconnect()` (`retry.reconnect` decides when) and again after a build that
+ * failed. Redirects are not followed unless `redirect` says so.
  */
 export function fetchTransport(source: FetchLike | FetchFactory, options: FetchTransportOptions = {}): TransportFactory {
-    const { init, redirect = "manual", rotateOn = () => true, isFatal, close } = options;
+    if ("rotateOn" in options) throw new Error("[CallPool] 'rotateOn' was replaced by 'retry.reconnect' in 0.11 (see migration notes)");
+    const { init, redirect = "manual", isFatal, close } = options;
     return (): Transport => {
         const factory = typeof source === "function" ? undefined : source;
-        let client = factory ? build(factory) : Promise.resolve(source as FetchLike);
+        let client: Promise<FetchLike> | undefined;
+        /** A new client; a failed build rejects the requests that await it, never the process, and the next request builds again. */
+        const build = (): Promise<FetchLike> => {
+            const next = Promise.resolve().then(() => factory!.create());
+            next.catch(() => {
+                if (client === next) client = undefined;
+            });
+            return next;
+        };
+        client = factory ? build() : Promise.resolve(source as FetchLike);
 
         return {
             async request({ url, method, headers, body, signal, timeout }) {
                 const attempt = attemptSignal(signal, timeout);
                 try {
                     // A client build may stall (e.g. waiting for a proxy): the attempt's signal still settles it
+                    client ??= build();
                     const fetch = await untilAborted(client, attempt.signal);
                     const response = await fetch(url.href, {
                         ...init,
@@ -108,9 +119,9 @@ export function fetchTransport(source: FetchLike | FetchFactory, options: FetchT
                     throw error;
                 }
             },
-            rotate: factory
-                ? context => {
-                    if (rotateOn(context)) client = build(factory);
+            reconnect: factory
+                ? () => {
+                    client = build();
                 }
                 : undefined,
             isFatal,
@@ -119,13 +130,6 @@ export function fetchTransport(source: FetchLike | FetchFactory, options: FetchT
             },
         };
     };
-}
-
-/** A new client; a failed build rejects the requests that await it, never the process. */
-function build(factory: FetchFactory): Promise<FetchLike> {
-    const client = Promise.resolve().then(() => factory.create());
-    client.catch(() => undefined);
-    return client;
 }
 
 /** The caller signal joined with the attempt timeout; `dispose` drops the timer and the listener. */

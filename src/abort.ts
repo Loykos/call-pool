@@ -1,6 +1,6 @@
 /**
  * `value`, or the signal's reason as soon as it aborts, for waits the pool
- * cannot cancel. The wait runs on: a stalled client build or rotation no longer
+ * cannot cancel. The wait runs on: a stalled client build or reconnection no longer
  * holds the request, its slot or `close()`; a job keeps its slot until it settles.
  */
 export function untilAborted<T>(value: T | Promise<T>, signal: AbortSignal | undefined): Promise<T> {

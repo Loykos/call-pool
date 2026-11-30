@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CallPool, CallPoolTimeoutError, undiciTransport, type CallPoolOptions, type RetryContext, type Transport, type TransportRequest, type TransportResponse } from "../../src/index";
+import { CallPool, CallPoolTimeoutError, undiciTransport, type CallPoolOptions, type ReconnectContext, type Transport, type TransportRequest, type TransportResponse } from "../../src/index";
 
 function response(statusCode = 200, body = '{"ok":true}'): TransportResponse {
     return {
@@ -12,7 +12,7 @@ function response(statusCode = 200, body = '{"ok":true}'): TransportResponse {
 /** A transport answering `statuses` in order (200 once they run out), recording what the pool hands it. */
 function fakeTransport(statuses: Array<number | Error> = [], extra: Partial<Transport> = {}) {
     const requests: TransportRequest[] = [];
-    const rotations: RetryContext[] = [];
+    const reconnections = { count: 0 };
     const close = vi.fn(async () => {});
     const transport: Transport = {
         async request(request) {
@@ -21,14 +21,14 @@ function fakeTransport(statuses: Array<number | Error> = [], extra: Partial<Tran
             if (next instanceof Error) throw next;
             return response(next);
         },
-        rotate: context => {
-            rotations.push(context);
+        reconnect: () => {
+            reconnections.count += 1;
         },
         close,
         ...extra,
     };
     const factory = vi.fn(() => transport);
-    return { factory, requests, rotations, close };
+    return { factory, requests, reconnections, close };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -70,34 +70,102 @@ describe("transport", () => {
         } finally { await pool.close(); }
     });
 
-    it("rotates before every retry, with the failed attempt and its status, never after a success", async () => {
-        const { factory, requests, rotations } = fakeTransport([403, 503]);
+    it("retries on the same connection when retry.reconnect is not set", async () => {
+        const { factory, requests, reconnections } = fakeTransport([403, 503]);
         const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0 }, transport: factory });
         try {
             await expect(pool.request("/")).resolves.toEqual({ ok: true });
             expect(requests).toHaveLength(3);
-            expect(rotations.map(({ attempt, status }) => [attempt, status])).toEqual([[1, 403], [2, 503]]);
+            expect(reconnections.count).toBe(0);
+            expect(pool.getStats().reconnects).toBe(0);
         } finally { await pool.close(); }
     });
 
-    it("rotates with the resolved status and with transport errors", async () => {
-        const failure = new Error("socket hang up");
-        const { factory, rotations } = fakeTransport([200, failure]);
+    it("reconnects only before the retries retry.reconnect selects, and reports each new connection", async () => {
+        const { factory, requests, reconnections } = fakeTransport([403, 503]);
+        const reported: ReconnectContext[] = [];
         const pool = new CallPool({
             baseUrl: "https://example.com",
-            retry: { delay: 0, codes: ["blocked"] },
-            resolveStatus: () => (rotations.length === 0 ? "blocked" : undefined),
+            retry: { delay: 0, reconnect: { codes: [403], onReconnect: context => reported.push(context) } },
             transport: factory,
         });
         try {
-            await pool.request("/");
-            expect(rotations.map(({ status, error }) => [status, error === failure])).toEqual([["blocked", false], [undefined, true]]);
+            await expect(pool.request("/")).resolves.toEqual({ ok: true });
+            expect(requests).toHaveLength(3);
+            expect(reconnections.count).toBe(1);
+            expect(reported.map(({ attempt, status, reconnects }) => [attempt, status, reconnects])).toEqual([[1, 403, 1]]);
+            expect(pool.getStats().reconnects).toBe(1);
         } finally { await pool.close(); }
     });
 
-    it("does not wait for a stalled rotation past the deadline or the caller's abort", async () => {
-        const { factory } = fakeTransport([503, 503], { rotate: () => new Promise<void>(() => {}) });
-        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0 }, transport: factory });
+    it("reconnects on a resolved status, and on transport errors only with networkErrors", async () => {
+        const failure = new Error("socket hang up");
+        const resolveStatus = () => (requests.length === 1 ? "blocked" : undefined);
+        const { factory, requests, reconnections } = fakeTransport([200, failure, failure]);
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, maxAttempts: 4, codes: ["blocked"], reconnect: { codes: ["blocked"] } }, resolveStatus, transport: factory });
+        try {
+            await pool.request("/");
+            expect(reconnections.count).toBe(1);
+        } finally { await pool.close(); }
+
+        const other = fakeTransport([failure, failure]);
+        const reconnecting = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { networkErrors: true } }, transport: other.factory });
+        try {
+            await reconnecting.request("/");
+            expect(other.reconnections.count).toBe(2);
+        } finally { await reconnecting.close(); }
+    });
+
+    it("reconnects once for the failures of one episode: attempts sent on the replaced connection retry on the new one", async () => {
+        let connection = 0;
+        let arrived = 0;
+        let release!: () => void;
+        const allInFlight = new Promise<void>(resolve => { release = resolve; });
+        const sentOn: number[] = [];
+        const { factory, reconnections } = fakeTransport([], {
+            async request() {
+                const used = connection;
+                sentOn.push(used);
+                if (used === 0 && ++arrived === 10) release();
+                if (used === 0) await allInFlight;
+                // The first connection is blocked; the second answers
+                return response(used === 0 ? 403 : 200);
+            },
+            reconnect: () => {
+                connection += 1;
+                reconnections.count += 1;
+            },
+        });
+        const pool = new CallPool({ baseUrl: "https://example.com", concurrency: { limit: 10 }, retry: { delay: 0, reconnect: { codes: [403] } }, transport: factory });
+        try {
+            const results = await Promise.all(Array.from({ length: 10 }, () => pool.request("/")));
+            expect(results).toHaveLength(10);
+            expect(reconnections.count).toBe(1);
+            expect(sentOn.filter(used => used === 1)).toHaveLength(10);
+            expect(pool.getStats().reconnects).toBe(1);
+        } finally { await pool.close(); }
+    });
+
+    it("reconnects again when the new connection fails too", async () => {
+        const { factory, reconnections } = fakeTransport([403, 403]);
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { codes: [403] } }, transport: factory });
+        try {
+            await expect(pool.request("/")).resolves.toEqual({ ok: true });
+            expect(reconnections.count).toBe(2);
+        } finally { await pool.close(); }
+    });
+
+    it("keeps the retry when onReconnect throws", async () => {
+        const { factory } = fakeTransport([403]);
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { codes: [403], onReconnect: () => { throw new Error("log down"); } } }, transport: factory });
+        try {
+            await expect(pool.request("/")).resolves.toEqual({ ok: true });
+        } finally { await pool.close(); }
+    });
+
+    it("does not wait for a stalled reconnection past the deadline or the caller's abort", async () => {
+        const { factory } = fakeTransport([503, 503], { reconnect: () => new Promise<void>(() => {}) });
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { codes: [503] } }, transport: factory });
         const controller = new AbortController();
         const reason = new Error("stop");
         try {
@@ -107,6 +175,21 @@ describe("transport", () => {
             await expect(aborted).rejects.toBe(reason);
             expect(pool.getStats().running).toBe(0);
         } finally { await pool.close(); }
+    });
+
+    it("refuses retry.reconnect with a transport that cannot reconnect, and a transport still exposing rotate", () => {
+        const { factory } = fakeTransport([], { reconnect: undefined });
+        expect(() => new CallPool({ baseUrl: "https://example.com", retry: { reconnect: { codes: [403] } }, transport: factory })).toThrow(/needs a transport that can reconnect/);
+        const legacy = fakeTransport([], { reconnect: undefined, rotate: () => {} } as Partial<Transport>);
+        expect(() => new CallPool({ baseUrl: "https://example.com", transport: legacy.factory })).toThrow(/'Transport.rotate' was replaced/);
+    });
+
+    it("refuses reconnect selectors the retry policy never repeats", () => {
+        const base = { baseUrl: "https://example.com", transport: fakeTransport().factory };
+        expect(() => new CallPool({ ...base, retry: { codes: ["5xx"], reconnect: { codes: [403] } } })).toThrow(/has 403, which 'retry.codes' does not retry/);
+        expect(() => new CallPool({ ...base, retry: { codes: [403], reconnect: { codes: ["4xx"] } } })).toThrow(/has "4xx"/);
+        expect(() => new CallPool({ ...base, retry: { networkErrors: false, reconnect: { networkErrors: true } } })).toThrow(/requires 'retry.networkErrors'/);
+        expect(() => new CallPool({ ...base, retry: { codes: ["4xx"], reconnect: { codes: [403] } } })).not.toThrow();
     });
 
     it("settles the caller at its abort, and keeps the slot and close() until the transport's request settles", async () => {
@@ -126,12 +209,12 @@ describe("transport", () => {
         expect(pool.getStats().running).toBe(0);
     });
 
-    it("does not rotate when the failure is not retried", async () => {
-        const { factory, rotations } = fakeTransport([404]);
-        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0 }, transport: factory });
+    it("does not reconnect when the failure is not retried", async () => {
+        const { factory, reconnections } = fakeTransport([404]);
+        const pool = new CallPool({ baseUrl: "https://example.com", retry: { delay: 0, reconnect: { codes: [403] } }, transport: factory });
         try {
             await expect(pool.request("/")).rejects.toMatchObject({ statusCode: 404 });
-            expect(rotations).toHaveLength(0);
+            expect(reconnections.count).toBe(0);
         } finally { await pool.close(); }
     });
 

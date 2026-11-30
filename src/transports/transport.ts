@@ -33,15 +33,6 @@ export interface TransportResponse {
     };
 }
 
-/** The attempt that just failed, handed to `Transport.rotate` before the pool retries it. */
-export interface RetryContext {
-    /** 1-based number of the failed attempt. */
-    attempt: number;
-    /** HTTP or resolved status (403, "blocked"); undefined for a transport error. */
-    status?: number | string;
-    error: unknown;
-}
-
 /** How requests reach the host: the pool decides when and how many, the transport how. */
 export interface Transport {
     /**
@@ -49,8 +40,14 @@ export interface Transport {
      * the caller at the abort, and keeps the slot and `close()` until then.
      */
     request(request: TransportRequest): Promise<TransportResponse>;
-    /** Before every retry: a new client, proxy session or IP. Concurrent failures may call it together. */
-    rotate?(context: RetryContext): void | Promise<void>;
+    /**
+     * Replaces the client with a new one, before the retries `retry.reconnect`
+     * selects: the pool calls it once per failure episode. Requests sent after
+     * the call use the new client even while it is still being built; the
+     * requests in flight finish on the old one. Without it `retry.reconnect`
+     * cannot be set.
+     */
+    reconnect?(): void | Promise<void>;
     /** Transport errors a retry cannot fix (invalid arguments, closed client). Default: none. */
     isFatal?(error: unknown): boolean;
     /** Releases sockets and clients once the pool has drained. */

@@ -1,5 +1,8 @@
 import type { NamedStatus, StatusCodeSelector } from "./types.js";
 
+/** `retry.codes` when not set. */
+export const DEFAULT_RETRY_CODES: readonly StatusCodeSelector[] = [403, 408, 429, "5xx"];
+
 /** Lowercase, starts with a letter: never confused with a code or "4xx"/"5xx". */
 export function isNamedStatus(value: unknown): value is NamedStatus {
     return typeof value === "string" && /^[a-z][a-z0-9_-]*$/.test(value);

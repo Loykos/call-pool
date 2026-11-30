@@ -11,14 +11,18 @@ export interface UndiciTransportOptions {
 /**
  * The default transport: an Undici `Pool` bound to the origin, or a `ProxyAgent`
  * when `network.uri` is set. `timeout` becomes `headersTimeout` and
- * `bodyTimeout` unless the request sets them itself.
+ * `bodyTimeout` unless the request sets them itself. `reconnect()` opens a new
+ * Pool (or ProxyAgent) and closes the old one once its requests are done.
  */
 export function undiciTransport({ network }: UndiciTransportOptions = {}): TransportFactory {
     validateNetwork(network);
     return ({ origin, connections }) => {
         const defaults = { connections, pipelining: 1, keepAliveTimeout: 10_000, headersTimeout: 30_000, bodyTimeout: 30_000 };
         const proxied = network !== undefined && "uri" in network && network.uri !== undefined;
-        const client = proxied ? new ProxyAgent({ ...defaults, ...network }) : new Pool(origin, { ...defaults, ...network });
+        const open = () => (proxied ? new ProxyAgent({ ...defaults, ...network }) : new Pool(origin, { ...defaults, ...network }));
+        let client = open();
+        /** Replaced clients, closing gracefully: `close()` waits for them too. */
+        const closing = new Set<Promise<void>>();
 
         return {
             request: ({ path, method, headers, body, signal, timeout, options }) =>
@@ -38,7 +42,15 @@ export function undiciTransport({ network }: UndiciTransportOptions = {}): Trans
                 error instanceof errors.InvalidArgumentError ||
                 error instanceof errors.InvalidReturnValueError ||
                 error instanceof errors.RequestAbortedError,
-            close: () => client.close(),
+            reconnect: () => {
+                const replaced = client.close().catch(() => undefined);
+                closing.add(replaced);
+                void replaced.finally(() => closing.delete(replaced));
+                client = open();
+            },
+            close: async () => {
+                await Promise.all([client.close(), ...closing]);
+            },
         };
     };
 }

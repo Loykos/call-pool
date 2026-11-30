@@ -181,8 +181,42 @@ The rate-limit signal requires `adaptive.enabled`. To pause the whole pool, enab
 | `retry.factor` | `number` | `2` | Backoff multiplier per retry |
 | `retry.maxDelay` | `number` | `60000` | Maximum backoff wait |
 | `retry.maxRetryAfter` | `number` | `60000` | Maximum wait from a valid `Retry-After` |
+| `retry.reconnect.codes` | `readonly StatusCodeSelector[]` | `[]` | Failures retried on a new connection; each must be in `retry.codes` |
+| `retry.reconnect.networkErrors` | `boolean` | `false` | Transport failures retried on a new connection; requires `retry.networkErrors` |
+| `retry.reconnect.onReconnect` | `(context) => void` | — | Called once per new connection with `{ attempt, status, error, reconnects }` |
 
 Codes accept HTTP errors from 400 to 599, `"4xx"`, `"5xx"`, or a named status from [status resolution](#status-resolution). A valid `Retry-After` (seconds or HTTP date) replaces exponential backoff for that response. Cancellation and invalid local arguments are never retried.
+
+#### Reconnecting
+
+`retry.codes` decides **whether** a failure is retried, `retry.reconnect` decides **from where**. Without `reconnect`, every retry reuses the current connection: right for a slow or overloaded server. With it, the selected failures make the transport open a new client before the retry: a new TLS session and, behind a proxy that assigns an IP per connection or with an impit `proxyUrl` function, a new IP.
+
+```ts
+import { CallPool } from "call-pool";
+import { impitTransport } from "call-pool/impit";
+
+const pool = new CallPool({
+    baseUrl: "https://www.example.com",
+    concurrency: { limit: 10 },
+    retry: {
+        codes: [403, 408, "5xx"],
+        reconnect: { codes: [403], onReconnect: ({ status, reconnects }) => console.log(`new IP after ${status}`, reconnects) },
+    },
+    transport: impitTransport({ browser: "chrome", proxyUrl: () => proxies.next() }),
+});
+```
+
+One failure episode reconnects once. When a blocked connection fails ten requests in flight, the first failure opens a new connection and the other nine, sent on the replaced one, retry on the new connection without opening another. A failure of an attempt sent on the new connection reconnects again. `getStats().reconnects` counts the connections opened.
+
+| Transport | A reconnection |
+| --- | --- |
+| `undiciTransport()` | Opens a new `Pool` or `ProxyAgent`; the old one closes once its requests are done |
+| `impitTransport({ proxyUrl: () => … })` | Builds a new client and asks the function for a proxy again |
+| `impitTransport({ proxyUrl: "…" })` or no proxy | Builds a new client: new connection, same IP |
+| `fetchTransport({ create })` | Calls `create()` again |
+| `fetchTransport(fetch)` | Not supported: `retry.reconnect` throws at construction |
+
+A selector `retry.codes` does not retry, or `networkErrors` without `retry.networkErrors`, is a configuration error raised by the constructor.
 
 ### Circuit breaker
 
@@ -268,7 +302,7 @@ await browser.close();
 | `fetchTransport(fetch)` | Any Fetch-compatible client, including Node's global `fetch` |
 | `impitTransport(options)` | Browser TLS and HTTP/2 fingerprints; import from `call-pool/impit` |
 
-With impit, `proxyUrl` can be a string or a function such as `() => proxies.next()`. A function is called for the initial client and again before retries.
+With impit, `proxyUrl` can be a string or a function such as `() => proxies.next()`. A function is called for the initial client and again at every [reconnection](#reconnecting).
 
 **Limits**
 
@@ -352,11 +386,24 @@ The generic `T` describes the expected body type; it does not validate the respo
 | `request<T>(path, options?)` | Queue a request and resolve with its parsed body or raw response |
 | `close()` | Reject queued requests, wait for active work, then close the transport |
 | `getCurrentConcurrency()` | Current concurrency limit, including adaptive adjustments |
-| `getStats()` | Snapshot of `{ queued, running, concurrency, pausedFor, circuitBreaker }` |
+| `getStats()` | Snapshot of `{ queued, running, concurrency, pausedFor, circuitBreaker, reconnects }` |
 
 Circuit state is `"disabled"`, `"closed"`, `"open"` or `"half-open"`. `pausedFor` is the remaining open wait in milliseconds, or `0` otherwise.
 
 ## Migration notes
+
+### 0.10.x to 0.11.0
+
+Retries no longer change client by default. In 0.10 a transport with a client factory (impit, `fetchTransport({ create })`) built a new client before every retry; now a retry reuses the connection unless `retry.reconnect` selects the failure.
+
+| 0.10 | 0.11 |
+| --- | --- |
+| `impitTransport({ proxyUrl, rotateOn: ctx => ctx.status === 403 })` | `impitTransport({ proxyUrl })` and `retry: { reconnect: { codes: [403] } }` |
+| `rotateOn` omitted (every retry) | `retry.reconnect` with the same codes as `retry.codes` and `networkErrors: true` |
+| `Transport.rotate(context)` | `Transport.reconnect()`; the pool decides when |
+| `RetryContext` | `ReconnectContext` in `retry.reconnect.onReconnect` |
+
+Passing `rotateOn`, or a transport that still has `rotate`, throws with a pointer to this section.
 
 ### 0.9.x to 0.10.0
 

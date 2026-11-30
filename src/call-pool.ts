@@ -1,10 +1,10 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { CallPoolOptions, CallPoolResponse, CallPoolStats, StatusCodeSelector, RateLimitSignalOptions, RequestOptions, ResolveStatus } from "./types.js";
+import { CallPoolOptions, CallPoolResponse, CallPoolStats, StatusCodeSelector, RateLimitSignalOptions, ReconnectOptions, RequestOptions, ResolveStatus } from "./types.js";
 import { CallPoolError, PoolClosedError } from "./errors.js";
 import { RateGate } from "./rate-gate.js";
 import { RequestScheduler } from "./scheduler.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
-import { isNamedStatus, matchesCode, parseRetryAfter } from "./http-policy.js";
+import { DEFAULT_RETRY_CODES, isNamedStatus, matchesCode, parseRetryAfter } from "./http-policy.js";
 import { RequestDeadline } from "./request-deadline.js";
 import { validateOptions, validateMaxElapsedTime, validateResolveStatus, validateTimeout } from "./validation.js";
 import type { Transport } from "./transports/transport.js";
@@ -35,6 +35,9 @@ export class CallPool {
     private retryCodes: readonly StatusCodeSelector[];
     private breaker: CircuitBreaker | undefined;
     private retryNetworkErrors: boolean;
+    private reconnectCodes: readonly StatusCodeSelector[];
+    private reconnectNetworkErrors: boolean;
+    private onReconnect: ReconnectOptions["onReconnect"];
     private defaultHeaders: Record<string, string>;
     private resolveStatus: ResolveStatus | undefined;
 
@@ -67,6 +70,11 @@ export class CallPool {
     private rateLimitedUntil: number = -Infinity;
     /** Successes still required after the last 429 before concurrency may grow */
     private rateLimitHold: number = 0;
+
+    // Connection State: bumped by every reconnection, so the failures of attempts
+    // sent on a replaced connection do not open another one.
+    private connection = 0;
+    private reconnects = 0;
 
     // Limiter State
     private currentConcurrency: number;
@@ -112,9 +120,12 @@ export class CallPool {
         this.maxRetryAfter = options.retry?.maxRetryAfter ?? 60_000;
         this.maxElapsedTime = options.maxElapsedTime;
         this.maxDelay = options.retry?.maxDelay ?? 60_000;
-        this.retryCodes = [...(options.retry?.codes ?? [403, 408, 429, "5xx"])];
+        this.retryCodes = [...(options.retry?.codes ?? DEFAULT_RETRY_CODES)];
         this.breaker = options.circuitBreaker?.enabled ? new CircuitBreaker(options.circuitBreaker) : undefined;
         this.retryNetworkErrors = options.retry?.networkErrors ?? true;
+        this.reconnectCodes = [...(options.retry?.reconnect?.codes ?? [])];
+        this.reconnectNetworkErrors = options.retry?.reconnect?.networkErrors ?? false;
+        this.onReconnect = options.retry?.reconnect?.onReconnect;
 
         // --- 3. CONCURRENCY SETUP ---
         // Adaptive pools may slow-start from initialConcurrency; otherwise
@@ -125,12 +136,26 @@ export class CallPool {
         this.baseUrl = new URL(options.baseUrl);
         const transport = options.transport ?? undiciTransport({ network: options.network });
         this.client = transport({ origin: this.baseUrl.origin, connections: concurrencyLimit });
+        this.assertCanReconnect();
         this.scheduler = new RequestScheduler({ maxConcurrent: this.currentConcurrency });
         const minTime = this.computeBaseMinTime(rateOpts);
         // The gate admits circuit probes atomically with quota/spacing, so it
         // also exists for a breaker without contractual rate limits.
         const needsGate = minTime > 0 || rateOpts?.quota || this.breaker;
         this.rateGate = needsGate ? new RateGate({ minTime, quota: rateOpts?.quota, breaker: this.breaker }) : null;
+    }
+
+    /** A transport that cannot open a new connection makes `retry.reconnect` a configuration error, caught here. */
+    private assertCanReconnect(): void {
+        if (this.client.reconnect) return;
+        const message = "rotate" in this.client
+            ? "[CallPool] 'Transport.rotate' was replaced by 'Transport.reconnect' in 0.11 (see migration notes)"
+            : this.reconnectCodes.length > 0 || this.reconnectNetworkErrors
+                ? "[CallPool] 'retry.reconnect' needs a transport that can reconnect: undiciTransport, impitTransport or fetchTransport with a factory"
+                : undefined;
+        if (!message) return;
+        void this.client.close().catch(() => undefined);
+        throw new Error(message);
     }
 
     private resolveRateLimitSignal(adaptOpts: CallPoolOptions["adaptive"]): Required<RateLimitSignalOptions> | null {
@@ -206,6 +231,8 @@ export class CallPool {
     private async executeWithRetry<T>(path: string, reqOpts: TransportOptions, exposeCookies: boolean, resolveStatus: ResolveStatus | undefined, deadline?: RequestDeadline): Promise<CallPoolResponse<T>> {
         const signal = reqOpts.signal instanceof AbortSignal ? reqOpts.signal : undefined;
         let delay = Math.min(this.retryDelay, this.maxDelay);
+        /** The connection the last attempt was sent on. */
+        const sent = { connection: this.connection };
 
         // Retry waits happen INSIDE the scheduler slot: a retrying logical job
         // keeps occupying its concurrency slot, which acts as natural backpressure.
@@ -214,7 +241,7 @@ export class CallPool {
             deadline?.assertCanWait(this.rateGate?.pausedFor() ?? 0);
 
             try {
-                const response = await this.executeOnce<T>(path, reqOpts, exposeCookies, resolveStatus, deadline);
+                const response = await this.executeOnce<T>(path, reqOpts, exposeCookies, resolveStatus, sent, deadline);
                 signal?.throwIfAborted();
                 deadline?.assertCanWait(0);
                 return response;
@@ -229,8 +256,8 @@ export class CallPool {
                 }
                 const retryable = this.isRetryableError(err);
                 if (!retryable || attempt >= this.maxAttempts) throw err;
-                // A stalled rotation must not outlive the caller's signal or maxElapsedTime
-                await untilAborted(this.client.rotate?.({ attempt, status: err instanceof CallPoolError ? err.resolvedStatus ?? err.statusCode : undefined, error: err }), signal);
+                // A stalled reconnection must not outlive the caller's signal or maxElapsedTime
+                await untilAborted(this.reconnectAfter(err, attempt, sent.connection), signal);
 
                 // An HTTP failure may carry a capped Retry-After wait, honored
                 // as-is instead of stacking the backoff delay on top of it.
@@ -252,6 +279,27 @@ export class CallPool {
         }
     }
 
+    /**
+     * Opens a new connection when `retry.reconnect` selects the failure and the
+     * attempt went out on the current connection: the other failures of the
+     * same episode were sent on the replaced one, and retry on the new one.
+     */
+    private reconnectAfter(err: unknown, attempt: number, connection: number): void | Promise<void> {
+        const status = err instanceof CallPoolError ? err.resolvedStatus ?? err.statusCode : undefined;
+        const selected = err instanceof CallPoolError
+            ? status !== undefined && matchesCode(status, this.reconnectCodes)
+            : this.reconnectNetworkErrors;
+        if (!selected || connection !== this.connection) return;
+        this.connection++;
+        this.reconnects++;
+        try {
+            this.onReconnect?.({ attempt, status, error: err, reconnects: this.reconnects });
+        } catch {
+            // A logging hook never fails the request it reports
+        }
+        return this.client.reconnect!();
+    }
+
     private isRetryableError(err: unknown): boolean {
         if (err instanceof CallPoolError) return err.retryable;
         if (err instanceof PoolClosedError) return false;
@@ -259,7 +307,7 @@ export class CallPool {
         return this.retryNetworkErrors;
     }
 
-    private async executeOnce<T>(path: string, reqOpts: TransportOptions, exposeCookies: boolean, resolveStatus: ResolveStatus | undefined, deadline?: RequestDeadline): Promise<CallPoolResponse<T>> {
+    private async executeOnce<T>(path: string, reqOpts: TransportOptions, exposeCookies: boolean, resolveStatus: ResolveStatus | undefined, sent: { connection: number }, deadline?: RequestDeadline): Promise<CallPoolResponse<T>> {
         const { body: requestBody, headers: requestHeaders, method = "GET", binary = false, signal: _signal, timeout, ...transportOptions } = reqOpts;
         // The type-level Omit doesn't stop plain-JS callers: drop the key for real.
         delete (transportOptions as { throwOnError?: boolean }).throwOnError;
@@ -285,6 +333,7 @@ export class CallPool {
             deadline?.assertCanWait(0);
             const start = performance.now();
             const origin = this.baseUrl.origin;
+            sent.connection = this.connection;
             const response = await this.client.request({
                 path,
                 // Built only by transports that read it: Undici takes `path` and keeps its own validation.
@@ -576,6 +625,7 @@ export class CallPool {
             concurrency: this.currentConcurrency,
             pausedFor: this.rateGate?.pausedFor() ?? 0,
             circuitBreaker: this.breaker?.getState() ?? "disabled",
+            reconnects: this.reconnects,
         };
     }
 
