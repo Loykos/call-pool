@@ -2,7 +2,7 @@
 
 [![license](https://img.shields.io/npm/l/call-pool)](https://github.com/Loykos/call-pool/blob/main/LICENSE)
 
-HTTP request pool for Node.js with concurrency control, rate limits, quotas, retries and adaptive throttling. Use Undici, a Fetch-compatible client or impit to make requests while CallPool manages when they run.
+HTTP request pool for Node.js with concurrency control, rate limits, quotas, retries with optional reconnection, and adaptive throttling. Use Undici, a Fetch-compatible client or impit to make requests while CallPool manages when they run.
 
 ## Installation
 
@@ -211,6 +211,7 @@ const pool = new CallPool({
     concurrency: { limit: 10 },
     retry: {
         codes: [403, 408, "5xx"],
+        // Reconnects on 403 only: of the default [403, 429], 429 is not retried here
         reconnect: { enabled: true, onReconnect: ({ status, reconnects }) => console.log(`new IP after ${status}`, reconnects) },
     },
     transport: impitTransport({ browser: "chrome", proxyUrl: () => proxies.next() }),
@@ -409,11 +410,11 @@ Circuit state is `"disabled"`, `"closed"`, `"open"` or `"half-open"`. `pausedFor
 
 ### 0.10.x to 0.11.0
 
-Retries no longer change client by default. In 0.10 a transport with a client factory (impit, `fetchTransport({ create })`) built a new client before every retry; now a retry reuses the connection unless `retry.reconnect` selects the failure.
+Retries no longer change client by default. In 0.10 a transport with a client factory (impit, `fetchTransport({ create })`) built a new client before every retry; now a retry reuses the connection unless `retry.reconnect` is enabled for that failure.
 
-| 0.10 | 0.11 |
+| 0.10 | 0.12 |
 | --- | --- |
-| `impitTransport({ proxyUrl, rotateOn: ctx => ctx.status === 403 })` | `impitTransport({ proxyUrl })` and `retry: { reconnect: { enabled: true, codes: [403] } }` (0.12) |
+| `impitTransport({ proxyUrl, rotateOn: ctx => ctx.status === 403 })` | `impitTransport({ proxyUrl })` and `retry: { reconnect: { enabled: true, codes: [403] } }` |
 | `rotateOn` omitted (every retry) | `retry.reconnect` enabled, with the same codes as `retry.codes` and `networkErrors: true` |
 | `Transport.rotate(context)` | `Transport.reconnect()`; the pool decides when |
 | `RetryContext` | `ReconnectContext` in `retry.reconnect.onReconnect` |
